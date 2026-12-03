@@ -16,6 +16,7 @@ import Data.Bitraversable (Bitraversable (bitraverse))
 import Data.Either (lefts)
 import Data.Foldable (Foldable (foldMap'))
 import Data.List (nub, partition)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import GCL.Common
 import GCL.Range (Range, MaybeRanged (..), maybeRangeOf, rangeOf, (<--->), maybeSetRangeOf, maybeSetRange)
@@ -83,6 +84,7 @@ data ScopeError =
       | ClauseArityMismatch Text [Maybe Range]
       | ParAssignmentMismatch (Maybe Range)
       | AssignToConst Text (Maybe Range)
+      | ArrayIntervalDependsOnVar Text (Maybe Range)  -- the name is a var or a definition that uses one
     deriving Show
 
 --------------------------------------------------------------------------------
@@ -215,6 +217,10 @@ instance ToAbstract Program A.Program where
 
          constsA <- zip constNames <$> mapM (toAbstract . snd) consts
          varsA <- zip varNames <$> mapM (toAbstract . snd) vars
+         noVarInArrayIntervals (varDependent (map nameToText varNames) vdefs)
+           ( map snd (consts ++ vars)
+               ++ [t | (_, _, ctors) <- tdefs, TypeDefnCtor _ fields <- ctors, t <- fields]
+               ++ [t | (_, Just t, _) <- vdefs] )
          globA <- inPureFragment (toAbstract glob)
 
          assertionsA <- inPureFragment (toAbstract assertions)
@@ -549,6 +555,53 @@ intervalEndpoints (Interval opening _ closing) = [lower opening, upper closing]
     lower (ExcludingOpening _ e) = e
     upper (IncludingClosing e _) = e
     upper (ExcludingClosing e _) = e
+
+-- | Reject array intervals whose endpoints use a name from 'varDependent'.
+-- The wp of @n := e@ substitutes @e@ for @n@ in the predicate only, not in
+-- declarations, so after @n@ changes an interval such as @[0 .. n)@ no longer
+-- describes the array.
+-- Program-level names are distinct, and 'freeVarsT' leaves out the names that
+-- quantifiers and case patterns inside an endpoint bind, so a free name in
+-- the list refers to that @var@ or definition.
+noVarInArrayIntervals :: [Text] -> [Type] -> AbsM ()
+noVarInArrayIntervals dependent =
+  mapM_ check . concatMap intervalEndpoints . concatMap arrayIntervals
+  where
+    check :: Expr -> AbsM ()
+    check endpoint =
+      case filter (`elem` freeVarsT endpoint) dependent of
+        x : _ -> throwError (ArrayIntervalDependsOnVar x (maybeRangeOf endpoint))
+        [] -> return ()
+
+-- | The @var@s, and the value definitions that use them directly or through
+-- other definitions.
+-- For example, with @var n@ and the definitions @j = n@, @k = j@,
+-- @g x = x + n@ and @h n = n@, the result has @n@, @j@, @k@ and @g@, but not
+-- @h@, whose parameter shadows the @var@.
+varDependent :: [Text] -> [(Name, Maybe Type, [([Pattern], Expr)])] -> [Text]
+varDependent vars vdefs = go vars
+  where
+    uses =
+      [ (nameToText name, foldMap clauseUses clauses)
+      | (name, _, clauses) <- vdefs
+      ]
+    clauseUses (patterns, body) =
+      freeVarsT body `Set.difference` foldMap freeVarsT patterns
+    go dependent =
+      case [name | (name, used) <- uses, name `notElem` dependent, any (`elem` dependent) used] of
+        [] -> dependent
+        new -> go (dependent ++ new)
+
+-- | The intervals of the array types in a type, including nested ones.
+arrayIntervals :: Type -> [Interval]
+arrayIntervals ty = case ty of
+  TArray _ interval _ elementType -> interval : arrayIntervals elementType
+  TApp left right -> arrayIntervals left ++ arrayIntervals right
+  TParen _ inner _ -> arrayIntervals inner
+  TBase {} -> []
+  TOp {} -> []
+  TData {} -> []
+  TMetaVar {} -> []
 
 instance ToAbstract TBase A.TBuiltIn where
   toAbstract (TInt _) = return A.TInt

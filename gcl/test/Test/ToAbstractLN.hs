@@ -331,13 +331,15 @@ tests =
       testCase "array intervals can refer to later declarations" $ do
         _ <- convert (Text.unlines ["var A : array [0 .. N) of Int", "con N : Int"])
         pure (),
-      -- var A : array [0 .. A[0]) of Int   -- 接受
+      -- con A : array [0 .. A[0]) of Int   -- 接受
       --
       -- 承上，因為所有 con／var 宣告同時進入同一個 scope，而 ToAbstractLN
       -- 只做 scope check、不檢查宣告間的相依或自我引用，所以 A 在自己的
       -- array interval 裡也算在 scope 內。
+      -- Interval 端點不能依賴 var（見 "array intervals cannot depend on vars"，
+      -- var A 的版本在那裡被拒絕），所以這裡用 con。
       testCase "array intervals can refer to the declared array itself" $ do
-        _ <- convert (Text.unlines ["var A : array [0 .. A[0]) of Int"])
+        _ <- convert (Text.unlines ["con A : array [0 .. A[0]) of Int"])
         pure (),
       -- con N : Int
       -- var A : array [0 .. {! !}] of Int                          -- 接受
@@ -391,6 +393,69 @@ tests =
       testCase "array intervals in constructor fields see {: :} definitions" $ do
         _ <- convert (Text.unlines ["{:", "  k = 10", "  data P = C (array [0 .. k) of Int)", ":}"])
         pure (),
+      -- 以下每個程式都以 var n : Int、con N : Int 開頭。
+      -- {: :} 裡的 ; 代表換行。
+      --
+      -- 接受（同一個程式）：
+      --   con A : array [0 .. N) of Int
+      --   var B : array [0 .. ⟨ + n : 0 <= n < N : n ⟩) of Int
+      --   {: k = 10; h n = n + 1; f : array [0 .. k + h 1) of Int -> Int; f a = 0 :}
+      --
+      -- 拒絕（各自一個程式，括號內是回報的名字）：
+      --   con A : array [0 .. n) of Int                                      (n)
+      --   var A : array [n .. N) of Int                                      (n)
+      --   var A : array [0 .. N) of array [0 .. n + 1) of Int                (n)
+      --   var A : array [0 .. A[0]) of Int                                   (A)
+      --   {: data P = C (array [0 .. n) of Int) :}                           (n)
+      --   {: f : array [0 .. n) of Int -> Int; f a = 0 :}                    (n)
+      --   {: k = n; data P = C (array [0 .. k) of Int) :}                    (k)
+      --   {: j = n; k = j; f : array [0 .. k) of Int -> Int; f a = 0 :}      (k)
+      --   {: g x = x + n; data P = C (array [0 .. g 1) of Int) :}            (g)
+      --
+      -- n := e 的 wp 只把 predicate 裡的 n 換成 e，不會改到宣告裡的 interval，
+      -- n 改變之後 [0 .. n) 就不再描述 array 的 domain，所以端點不能依賴 var。
+      -- {: :} 的定義可以引用 var，直接或經由其他定義引用 var 的定義也會跟著 n 變，同樣不能用。
+      -- con／var 宣告、巢狀 array、constructor field、signature 裡的 interval 都要檢查。
+      -- var A 的 interval 引用 A 自己，A 是 var，所以拒絕；con 的版本見上面的 self-reference test。
+      -- 量詞的 binder n、h 的參數 n 都遮住 var n，不算依賴 var；k = 10 是固定值。
+      -- Error 的 range 指向依賴 var 的端點。
+      testCase "array intervals cannot depend on vars" $ do
+        let decls = ["var n : Int", "con N : Int"]
+        _ <-
+          convert $
+            Text.unlines
+              ( decls
+                  ++ [ "con A : array [0 .. N) of Int",
+                       "var B : array [0 .. ⟨ + n : 0 <= n < N : n ⟩) of Int",
+                       "{:",
+                       "  k = 10",
+                       "  h n = n + 1",
+                       "  f : array [0 .. k + h 1) of Int -> Int",
+                       "  f a = 0",
+                       ":}"
+                     ]
+              )
+        let rejects (name, src) = do
+              result <- runConvert (Text.unlines (decls ++ src))
+              case result of
+                Left (ArrayIntervalDependsOnVar x _) -> x @?= name
+                other -> assertFailure (show src ++ ": expected ArrayIntervalDependsOnVar, got " ++ show other)
+        mapM_
+          rejects
+          [ ("n", ["con A : array [0 .. n) of Int"]),
+            ("n", ["var A : array [n .. N) of Int"]),
+            ("n", ["var A : array [0 .. N) of array [0 .. n + 1) of Int"]),
+            ("A", ["var A : array [0 .. A[0]) of Int"]),
+            ("n", ["{:", "  data P = C (array [0 .. n) of Int)", ":}"]),
+            ("n", ["{:", "  f : array [0 .. n) of Int -> Int", "  f a = 0", ":}"]),
+            ("k", ["{:", "  k = n", "  data P = C (array [0 .. k) of Int)", ":}"]),
+            ("k", ["{:", "  j = n", "  k = j", "  f : array [0 .. k) of Int -> Int", "  f a = 0", ":}"]),
+            ("g", ["{:", "  g x = x + n", "  data P = C (array [0 .. g 1) of Int)", ":}"])
+          ]
+        result <- runConvert (Text.unlines (decls ++ ["var A : array [0 .. n + 1) of Int"]))
+        case result of
+          Left (ArrayIntervalDependsOnVar _ range) -> range @?= Just (mkRange (mkPos 3 21) (mkPos 3 26))
+          other -> assertFailure ("expected ArrayIntervalDependsOnVar, got " ++ show other),
       -- con a : Int
       -- var x : Int
       -- x := a                       -- 接受
